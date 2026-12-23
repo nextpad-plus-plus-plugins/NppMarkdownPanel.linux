@@ -35,8 +35,17 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 static const char *PLUGIN_NAME = "Markdown Panel";
-static const int NB_FUNC = 11;
+static const int NB_FUNC = 14;
 static FuncItem funcItem[NB_FUNC];
+
+// Menu indices that are referenced from code (checkmarks, panel-restore
+// metadata). Keep in step with the addItem() sequence in setInfo().
+enum {
+    kCmdTogglePanel      = 0,
+    kCmdToggleOutline    = 1,
+    kCmdSyncCaret        = 3,
+    kCmdSyncFirstVisible = 4,
+};
 static NppData nppData;
 
 static const int RENDER_DEBOUNCE_MS = 400;
@@ -87,6 +96,10 @@ static std::string sCurrentTempHtmlPath;
 // by both sync directions, applied after the re-render on buffer activation.
 static std::map<std::string, intptr_t> sScrollMemory;
 static intptr_t sRestoreScrollLine = -1;
+
+// Session-scoped outline (TOC) visibility — not persisted, Windows-plugin
+// parity. Re-applied to the page after every render via window._nmpOutlineShown.
+static bool sOutlineShown = false;
 static std::string sResourcesDir;
 static std::string sFullTemplate;
 
@@ -114,6 +127,9 @@ static void exportCurrentToPdfCmd();
 static void renderMarkdownDirect();
 static void renderMarkdownDeferred();
 static std::string getEditorText();
+static std::string getEditorSelectionText();
+static void toggleOutlineCmd();
+static void copyFormattedDocumentCmd();
 // Preview → editor bridge (script-message callbacks)
 static void applyPreviewScrollToEditor(intptr_t docLine);
 static void locateWordFromPreview(const char *word, intptr_t startLine,
@@ -400,6 +416,19 @@ static void buildTemplate() {
 .footnotes { font-size: 85%; color: var(--color-blockquote); border-top: 1px solid var(--color-heading-border); margin-top: 24px; padding-top: 8px; }
 li > input[type="checkbox"] { cursor: pointer; }
 li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.4em; }
+/* Document outline (TOC) — fixed right-side panel, toggled from the menu. */
+#nmp-outline { position: fixed; top: 0; right: 0; bottom: 0; width: 230px; overflow-y: auto;
+  background: var(--color-bg); border-left: 1px solid var(--color-border);
+  padding: 8px 0; z-index: 50; display: none; }
+#nmp-outline.shown { display: block; }
+#nmp-outline a { display: block; padding: 3px 12px 3px 10px; color: var(--color-fg);
+  text-decoration: none; font-size: 12px; line-height: 1.5;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#nmp-outline a:hover { background: var(--color-code-bg); color: var(--color-link); text-decoration: none; }
+#nmp-outline .nmp-outline-empty { padding: 3px 12px; color: var(--color-blockquote); font-size: 12px; font-style: italic; }
+body.nmp-outline-shown { margin-left: 8px; margin-right: 242px; }
+@media print { #nmp-outline { display: none !important; }
+  body.nmp-outline-shown { margin-left: auto; margin-right: auto; } }
 </style>
 )CSS2";
 
@@ -537,7 +566,14 @@ function renderMarkdown(md) {
   if (window.DOMPurify) {
     html = DOMPurify.sanitize(html, {
       ALLOWED_URI_REGEXP:
-        /^(?:(?:https?|mailto|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+        /^(?:(?:https?|mailto|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+      // KaTeX embeds the TeX source as <semantics><annotation encoding=
+      // "application/x-tex"> inside its hidden MathML — DOMPurify's default
+      // MathML profile drops these two (keeping their text, which then
+      // duplicates in text extraction). Both are inert semantic containers;
+      // the DOCX exporter reads the TeX source from the annotation.
+      ADD_TAGS: ['annotation', 'semantics'],
+      ADD_ATTR: ['encoding']
     });
     document.getElementById('content').innerHTML = html;
   } else {
@@ -549,6 +585,10 @@ function renderMarkdown(md) {
   // ALREADY-SANITIZED DOM, and only move/insert nodes from a fixed set.
   _transformAlerts();
   _wireTaskCheckboxes();
+
+  // Document outline (TOC): rebuild from the fresh DOM, re-apply visibility.
+  _buildOutline();
+  nmpSetOutline(!!window._nmpOutlineShown);
 
   // Cache-bust local images: append ?v=<gen> so an image edited on disk gets
   // a fresh cache key (native bumps window._imgGen; the file loader ignores
@@ -631,6 +671,52 @@ function _wireTaskCheckboxes() {
                                          checked: !!box.checked });
     });
   });
+}
+
+// ─────────────────── Document outline (TOC) ───────────────────
+// Fixed right-side list of the document's headings (h1-h6 inside #content,
+// which already carry block-N ids from the scroll-sync post-process).
+// Rebuilt on every render; visibility is session state owned by native code
+// (window._nmpOutlineShown), toggled from the "Toggle Outline" menu item.
+function _buildOutline() {
+  var ol = document.getElementById('nmp-outline');
+  if (!ol) {
+    ol = document.createElement('div');
+    ol.id = 'nmp-outline';
+    document.body.appendChild(ol);
+  }
+  ol.textContent = '';
+  var hs = document.querySelectorAll(
+    '#content h1, #content h2, #content h3, #content h4, #content h5, #content h6');
+  if (!hs.length) {
+    var empty = document.createElement('div');
+    empty.className = 'nmp-outline-empty';
+    empty.textContent = 'No headings';
+    ol.appendChild(empty);
+    return;
+  }
+  hs.forEach(function(h) {
+    var a = document.createElement('a');
+    a.textContent = h.textContent;
+    a.title = h.textContent;
+    a.href = '#' + (h.id || '');
+    a.style.paddingLeft = (10 + (parseInt(h.tagName.slice(1), 10) - 1) * 12) + 'px';
+    a.addEventListener('click', function(e) {
+      // Instant (non-smooth) jump: it emits a single scroll event inside the
+      // user-input window, so the normal preview-scroll reporting applies —
+      // scroll memory updates and reverse sync (when enabled) follows.
+      e.preventDefault();
+      window.scrollTo(0, Math.max(0, h.offsetTop - 8));
+    });
+    ol.appendChild(a);
+  });
+}
+
+function nmpSetOutline(show) {
+  window._nmpOutlineShown = !!show;
+  var ol = document.getElementById('nmp-outline');
+  if (ol) ol.classList.toggle('shown', !!show);
+  document.body.classList.toggle('nmp-outline-shown', !!show);
 }
 
 window._searchQuery = '';
@@ -1610,6 +1696,22 @@ static std::string getEditorText() {
     return buf;
 }
 
+// Current editor selection as UTF-8, or "" when there is none. Used by the
+// export/copy commands: a non-empty selection means "export just this part"
+// (Windows Markdown_with_Mermaid parity). Scintilla 5.x SCI_GETSELTEXT(0,0)
+// returns the byte length WITHOUT the NUL but still writes one after the text.
+static std::string getEditorSelectionText() {
+    void *h = getCurScintilla();
+    if (!h) return "";
+    intptr_t len = sci(h, SCI_GETSELTEXT, 0, 0);
+    if (len <= 0 || len > 5 * 1024 * 1024) return "";
+    std::string buf((size_t)len + 1, '\0');
+    sci(h, SCI_GETSELTEXT, 0, (intptr_t)buf.data());
+    buf.resize((size_t)len);
+    while (!buf.empty() && buf.back() == '\0') buf.pop_back();  // older-API slack
+    return buf;
+}
+
 static gboolean deferredRenderCb(gpointer);
 
 static void renderMarkdownDirect() {
@@ -1619,7 +1721,8 @@ static void renderMarkdownDirect() {
     if (!isSupportedExtension()) {
         runJS(sWebView,
             "document.getElementById('content').innerHTML = "
-            "'<p style=\"color:#888;font-style:italic;\">Current file is not a Markdown file.</p>';");
+            "'<p style=\"color:#888;font-style:italic;\">Current file is not a Markdown file.</p>';"
+            "if (typeof _buildOutline === 'function') _buildOutline();");
         return;
     }
 
@@ -1644,6 +1747,7 @@ static void renderMarkdownDirect() {
     }
 
     std::string js = "window._imgGen=" + std::to_string(sImageGeneration) +
+                     "; window._nmpOutlineShown=" + (sOutlineShown ? "1" : "0") +
                      "; renderMarkdown(" + jsonEscape(text) + ");";
     // Buffer switch with a remembered position: re-apply it now that the new
     // document's DOM (and blockMap) exist. renderMarkdown() is synchronous,
@@ -1848,7 +1952,7 @@ static void togglePanel() {
     bool targetShown = !markdownPanelIsShown();
 
     sPanelVisible = targetShown;
-    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[0].cmdID, targetShown ? 1 : 0);
+    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[kCmdTogglePanel].cmdID, targetShown ? 1 : 0);
 
     if (targetShown) {
         npp(NPPM_DMM_SHOWPANEL, (unsigned long)g_panelHandle, 0);
@@ -1861,9 +1965,27 @@ static void togglePanel() {
     }
 }
 
+// Toggle the in-preview document outline (TOC). Shows the panel first when it
+// isn't visible — toggling an outline nobody can see would be a silent no-op.
+// Session state only (Windows-plugin parity): every render re-applies it via
+// the window._nmpOutlineShown seed in renderMarkdownDirect().
+static void toggleOutlineCmd() {
+    sOutlineShown = !sOutlineShown;
+    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[kCmdToggleOutline].cmdID,
+        sOutlineShown ? 1 : 0);
+    if (sOutlineShown && !sPanelVisible) {
+        togglePanel();          // the render path applies the outline state
+        return;
+    }
+    if (sWebView && sWebViewReady) {
+        runJS(sWebView, std::string("if (typeof nmpSetOutline === 'function') nmpSetOutline(") +
+                        (sOutlineShown ? "1" : "0") + ");");
+    }
+}
+
 static void syncWithCaretCmd() {
     sSettings.syncWithCaret = !sSettings.syncWithCaret;
-    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[2].cmdID,
+    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[kCmdSyncCaret].cmdID,
         sSettings.syncWithCaret ? 1 : 0);
     saveSettings();
     sLastCaretLine        = -1;
@@ -1873,7 +1995,7 @@ static void syncWithCaretCmd() {
 
 static void syncWithFirstVisibleLineCmd() {
     sSettings.syncWithFirstVisibleLine = !sSettings.syncWithFirstVisibleLine;
-    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[3].cmdID,
+    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[kCmdSyncFirstVisible].cmdID,
         sSettings.syncWithFirstVisibleLine ? 1 : 0);
     saveSettings();
     sLastCaretLine        = -1;
@@ -2096,7 +2218,7 @@ static const char *kExportInlineHtmlJS =
     "window.__nppExportHtml = null;"
     "(async () => { try {"
     "  const clone = document.documentElement.cloneNode(true);"
-    "  clone.querySelectorAll('script').forEach(s => s.remove());"
+    "  clone.querySelectorAll('script, #nmp-outline').forEach(s => s.remove());"
     "  const imgs = Array.from(clone.querySelectorAll('img'));"
     "  for (const img of imgs) { try {"
     "    const s = img.getAttribute('src');"
@@ -2105,7 +2227,18 @@ static const char *kExportInlineHtmlJS =
     "      const resp = await fetch(abs); const blob = await resp.blob();"
     "      const durl = await new Promise((res, rej) => { const fr = new FileReader();"
     "        fr.onloadend = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(blob); });"
-    "      img.setAttribute('src', durl);"
+    // file: fetches often come back untyped (application/octet-stream) and
+    // strict consumers won't sniff — retype from the URL's extension.
+    "      let fixed = durl;"
+    "      const mm = typeof durl === 'string' ? durl.match(/^data:([^;,]*)/) : null;"
+    "      if (mm && !/^image\\//i.test(mm[1])) {"
+    "        const ext = (abs.split(/[?#]/)[0].split('.').pop() || '').toLowerCase();"
+    "        const mime = ({png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',"
+    "          webp:'image/webp',svg:'image/svg+xml',bmp:'image/bmp',tiff:'image/tiff',"
+    "          heic:'image/heic'})[ext] || 'image/png';"
+    "        fixed = durl.replace(/^data:[^;,]*/, 'data:' + mime);"
+    "      }"
+    "      img.setAttribute('src', fixed);"
     "    }"
     "  } catch (e) {} }"
     "  window.__nppExportHtml = '<!DOCTYPE html>\\n' + clone.outerHTML;"
@@ -2147,17 +2280,37 @@ static EvalResult evalSync(WebKitWebView *view, const char *js, double timeoutSe
     return *er;   // default-valued if it timed out; object stays alive via cbRef
 }
 
-// Render the CURRENT buffer into the export view and wait (bounded) for the
-// markdown + async diagram engines to settle.
-static bool exportRenderCurrentAndSettle() {
+// Neutralize the dark-scheme CSS in the EXPORT view: DOCX and formatted copy
+// bake concrete colors into the output, and a dark desktop theme must not
+// freeze dark-palette colors into white documents (macOS forces the light
+// NSAppearance on its export view; WebKitGTK has no per-view appearance, so
+// the dark @media rules — and the media-attributed hljs dark <style> — are
+// deleted through the CSSOM instead, which is just as deterministic).
+static void exportForceLightScheme() {
+    static const char *js =
+        "(function(){try{"
+        "for (const sheet of Array.from(document.styleSheets)) { try {"
+        "  const node = sheet.ownerNode;"
+        "  if (node && node.media && /prefers-color-scheme:\\s*dark/.test(node.media)) {"
+        "    node.remove(); continue;"
+        "  }"
+        "  for (let i = sheet.cssRules.length - 1; i >= 0; i--) {"
+        "    const r = sheet.cssRules[i];"
+        "    if (r.type === CSSRule.MEDIA_RULE &&"
+        "        /prefers-color-scheme:\\s*dark/.test(r.conditionText))"
+        "      sheet.deleteRule(i);"
+        "  }"
+        "} catch (e) {} }"
+        "}catch(e){} return true;})()";
+    evalSync(sExportWebView, js, 5.0);
+}
+
+// Render `text` (already selection-resolved and mmd-wrapped by the caller)
+// into the export view and wait (bounded) for the markdown + async diagram
+// engines to settle.
+static bool exportRenderAndSettle(const std::string &text) {
     if (!sExportWebView) return false;
     if (!pumpUntilFlag(15.0, &sExportNavDone)) return false;   // template loaded
-
-    std::string text = getEditorText();
-    std::string ext = getCurrentExtension();
-    if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
-    for (auto &c : ext) c = (char)tolower((unsigned char)c);
-    if (ext == "mmd") text = "```mermaid\n" + text + "\n```\n";
 
     std::string js = "renderMarkdown(" + jsonEscape(text) + "); true;";
     EvalResult r = evalSync(sExportWebView, js.c_str(), 15.0);
@@ -2193,18 +2346,96 @@ static bool exportCaptureHtml(const std::string &destPath) {
     return false;
 }
 
-static void exportCurrentFile(bool wantPDF) {
+// Inject a resource script into the export view. Native-evaluated JS is
+// exempt from the page CSP, so the (large) export-only libraries never have
+// to live in the preview template. The trailing ";0;" pins the script's
+// completion value to a trivially-serializable result (docx.iife.js otherwise
+// ends in an assignment of its whole exports object, which WebKit would try
+// to marshal back).
+static bool exportInjectScript(const std::string &filename) {
+    std::string js = readFileToString(sResourcesDir + "/" + filename);
+    if (js.empty()) {
+        g_warning("[MarkdownPanel] Missing resource: %s", filename.c_str());
+        return false;
+    }
+    js += "\n;0;";
+    EvalResult r = evalSync(sExportWebView, js.c_str(), 20.0);
+    return r.done;
+}
+
+// Capture the rendered export view as DOCX via docx.iife.js (docx 9.12.0,
+// MIT) + the nmp-docx.js DOM adapter, both injected on demand. The adapter's
+// promise result lands on a polled global — WebKitGTK's evaluate has no
+// callAsyncJavaScript, same pattern as the HTML capture above.
+static bool exportCaptureDocx(const std::string &destPath, const std::string &title) {
+    if (!exportInjectScript("docx.iife.js")) return false;
+    if (!exportInjectScript("nmp-docx.js"))  return false;
+
+    std::string kick =
+        "window.__nppDocxData = null; window.__nppDocxMissing = 0;"
+        "(async () => { try {"
+        "  const r = await window.nmpBuildDocx({ title: " + jsonEscape(title) + " });"
+        "  window.__nppDocxMissing = (r && r.missing) | 0;"
+        "  window.__nppDocxData = (r && r.data) || '';"
+        "} catch (e) { window.__nppDocxData = ''; } })(); true;";
+    EvalResult k = evalSync(sExportWebView, kick.c_str(), 10.0);
+    if (!k.done) return false;
+
+    gint64 deadline = g_get_monotonic_time() + (gint64)(90.0 * G_USEC_PER_SEC);
+    while (g_get_monotonic_time() < deadline) {
+        EvalResult r = evalSync(sExportWebView,
+            "window.__nppDocxData === null ? '' : window.__nppDocxData", 5.0);
+        if (r.done && !r.str.empty()) {
+            size_t comma = r.str.find(',');
+            if (comma == std::string::npos) return false;
+            gsize blen = 0;
+            guchar *bytes = g_base64_decode(r.str.c_str() + comma + 1, &blen);
+            bool ok = bytes && blen &&
+                g_file_set_contents(destPath.c_str(), (const gchar *)bytes,
+                                    (gssize)blen, NULL);
+            g_free(bytes);
+            if (ok) {
+                EvalResult m = evalSync(sExportWebView,
+                    "String(window.__nppDocxMissing || 0)", 2.0);
+                if (m.done && !m.str.empty() && m.str != "0")
+                    g_message("[MarkdownPanel] DOCX export: %s image(s) could not be embedded.",
+                              m.str.c_str());
+            }
+            return ok;
+        }
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(50000);
+    }
+    g_warning("[MarkdownPanel] DOCX build timed out");
+    return false;
+}
+
+enum class NmpExportFormat { Html, Pdf, Docx };
+
+// Menu/macro entry point: export the current file next to the source, silently.
+// A non-empty editor selection exports just that part (Windows
+// Markdown_with_Mermaid parity) — into "<stem>-selection.<ext>" so a stray
+// selection can never silently replace a full-document export.
+static void exportCurrentFile(NmpExportFormat format) {
     if (sExporting) return;   // never re-enter (nested main-context pumps)
 
     std::string fp = getCurrentFilePath();
     if (fp.empty()) {   // untitled/unsaved → non-blocking warning, skip
         GtkAlertDialog *a = gtk_alert_dialog_new("Export skipped");
-        gtk_alert_dialog_set_detail(a,
-            "Save the file before exporting it to HTML or PDF.");
+        gtk_alert_dialog_set_detail(a, "Save the file before exporting it.");
         gtk_alert_dialog_show(a, GTK_WINDOW(nppData.nppHandle));
         g_object_unref(a);
         return;
     }
+
+    std::string sel  = getEditorSelectionText();
+    bool selActive   = !sel.empty();
+    std::string text = selActive ? sel : getEditorText();
+
+    std::string ext = getCurrentExtension();
+    if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+    for (auto &c : ext) c = (char)tolower((unsigned char)c);
+    if (ext == "mmd") text = "```mermaid\n" + text + "\n```\n";   // standalone diagram file
 
     std::string stem = fp;
     {
@@ -2213,7 +2444,10 @@ static void exportCurrentFile(bool wantPDF) {
         if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
             stem = stem.substr(0, dot);
     }
-    std::string dest = stem + (wantPDF ? ".pdf" : ".html");
+    if (selActive) stem += "-selection";
+    const char *extOut = (format == NmpExportFormat::Pdf)  ? "pdf"
+                       : (format == NmpExportFormat::Docx) ? "docx" : "html";
+    std::string dest = stem + "." + extOut;
 
     if (sFullTemplate.empty()) buildTemplate();
     if (sFullTemplate.empty()) {
@@ -2226,18 +2460,104 @@ static void exportCurrentFile(bool wantPDF) {
     loadTemplateIntoExportWebView();
 
     bool ok = false;
-    if (exportRenderCurrentAndSettle())
-        ok = wantPDF ? writePaginatedPdf(sExportWebView, dest)
-                     : exportCaptureHtml(dest);
+    if (exportRenderAndSettle(text)) {
+        // DOCX bakes concrete colors into the document — strip the dark
+        // palette before capture so a dark desktop theme can't freeze dark
+        // colors into a white Word page. HTML/PDF keep their behavior.
+        if (format == NmpExportFormat::Docx) exportForceLightScheme();
+        gchar *base = g_path_get_basename(dest.c_str());
+        std::string title = base ? base : "Markdown document";
+        g_free(base);
+        size_t dot = title.rfind('.');
+        if (dot != std::string::npos) title.resize(dot);
+        switch (format) {
+            case NmpExportFormat::Html: ok = exportCaptureHtml(dest); break;
+            case NmpExportFormat::Pdf:  ok = writePaginatedPdf(sExportWebView, dest); break;
+            case NmpExportFormat::Docx: ok = exportCaptureDocx(dest, title); break;
+        }
+    }
 
     sExporting = false;
 
-    g_message("[MarkdownPanel] Export %s -> %s : %s", wantPDF ? "PDF" : "HTML",
-              dest.c_str(), ok ? "OK" : "FAILED");
+    g_message("[MarkdownPanel] Export %s%s -> %s : %s", extOut,
+              selActive ? " (selection)" : "", dest.c_str(), ok ? "OK" : "FAILED");
 }
 
-static void exportCurrentToHtmlCmd() { exportCurrentFile(false); }
-static void exportCurrentToPdfCmd()  { exportCurrentFile(true);  }
+static void exportCurrentToHtmlCmd() { exportCurrentFile(NmpExportFormat::Html); }
+static void exportCurrentToPdfCmd()  { exportCurrentFile(NmpExportFormat::Pdf);  }
+static void exportCurrentToDocxCmd() { exportCurrentFile(NmpExportFormat::Docx); }
+
+// "Copy Formatted Document": render fresh in the hidden export view
+// (selection-aware exactly like the exports), snapshot the DOM with inline
+// computed styles + embedded local images + rasterized diagrams (nmp-copy.js),
+// and put HTML + plain-text flavors on the clipboard.
+static void copyFormattedDocumentCmd() {
+    if (sExporting) return;
+
+    std::string sel  = getEditorSelectionText();
+    bool selActive   = !sel.empty();
+    std::string text = selActive ? sel : getEditorText();
+    if (text.empty()) return;
+
+    std::string ext = getCurrentExtension();
+    if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+    for (auto &c : ext) c = (char)tolower((unsigned char)c);
+    if (ext == "mmd") text = "```mermaid\n" + text + "\n```\n";
+
+    if (sFullTemplate.empty()) buildTemplate();
+    if (sFullTemplate.empty()) return;
+
+    sExporting = true;
+    ensureExportWebView();
+    loadTemplateIntoExportWebView();
+
+    bool ok = false;
+    if (exportRenderAndSettle(text) && exportInjectScript("nmp-copy.js")) {
+        // The snapshot freezes computed styles — force the LIGHT palette so a
+        // dark desktop theme can't freeze dark colors into pasted documents.
+        exportForceLightScheme();
+        std::string kick =
+            "window.__nppCopyHtml = null; window.__nppCopyText = '';"
+            "(async () => { try {"
+            "  const r = await window.nmpFormattedCopy();"
+            "  window.__nppCopyText = (r && r.text) || '';"
+            "  window.__nppCopyHtml = (r && r.html) || '';"
+            "} catch (e) { window.__nppCopyHtml = ''; } })(); true;";
+        EvalResult k = evalSync(sExportWebView, kick.c_str(), 10.0);
+        if (k.done) {
+            gint64 deadline = g_get_monotonic_time() + (gint64)(60.0 * G_USEC_PER_SEC);
+            while (g_get_monotonic_time() < deadline) {
+                EvalResult r = evalSync(sExportWebView,
+                    "window.__nppCopyHtml === null ? '' : window.__nppCopyHtml", 5.0);
+                if (r.done && !r.str.empty()) {
+                    EvalResult t = evalSync(sExportWebView, "window.__nppCopyText", 5.0);
+                    // Charset meta first: some readers decode the text/html
+                    // flavor as Latin-1 without it, garbling non-ASCII.
+                    std::string flavored = "<meta charset=\"utf-8\">" + r.str;
+                    GdkClipboard *cb = gdk_display_get_clipboard(gdk_display_get_default());
+                    GBytes *hb = g_bytes_new(flavored.data(), flavored.size());
+                    GdkContentProvider *provs[2] = {
+                        gdk_content_provider_new_for_bytes("text/html", hb),
+                        gdk_content_provider_new_typed(G_TYPE_STRING,
+                                                       t.done ? t.str.c_str() : ""),
+                    };
+                    GdkContentProvider *uni =
+                        gdk_content_provider_new_union(provs, 2);
+                    gdk_clipboard_set_content(cb, uni);
+                    g_object_unref(uni);
+                    g_bytes_unref(hb);
+                    ok = true;
+                    break;
+                }
+                g_main_context_iteration(NULL, FALSE);
+                g_usleep(50000);
+            }
+        }
+    }
+    sExporting = false;
+    g_message("[MarkdownPanel] Copy formatted%s : %s",
+              selActive ? " (selection)" : "", ok ? "OK" : "FAILED");
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Settings dialog (GTK4 async window; apply-on-Save like the macOS modal)
@@ -2302,8 +2622,8 @@ static void on_settings_save(GtkButton *, gpointer) {
     sSettings.syncPreviewToEditor =
         gtk_check_button_get_active(GTK_CHECK_BUTTON(sDlg.chk_syncprev));
 
-    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[2].cmdID, sSettings.syncWithCaret ? 1 : 0);
-    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[3].cmdID, sSettings.syncWithFirstVisibleLine ? 1 : 0);
+    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[kCmdSyncCaret].cmdID, sSettings.syncWithCaret ? 1 : 0);
+    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[kCmdSyncFirstVisible].cmdID, sSettings.syncWithFirstVisibleLine ? 1 : 0);
 
     saveSettings();
     gtk_window_destroy(GTK_WINDOW(sDlg.win));
@@ -2483,10 +2803,14 @@ static void showAboutCmd() {
         "- Relative image support\n"
         "- Dark mode support\n"
         "- Scroll synchronization (position kept per document)\n"
-        "- Export to HTML / PDF\n"
+        "- Document outline (TOC) panel\n"
+        "- Export to HTML, PDF and DOCX (selection-aware)\n"
+        "- Copy the rendered document as rich text\n"
         "- YAML frontmatter display\n"
         "- Mermaid diagram support (optional)\n\n"
-        "Rendering: marked.js + KaTeX + highlight.js in WebKitGTK\n\n"
+        "Rendering: marked.js + KaTeX + highlight.js in WebKitGTK\n"
+        "DOCX: docx.iife.js (MIT); outline/selection export/formatted copy\n"
+        "adapted from Markdown_with_Mermaid (MIT, Artyom Nikiforov)\n\n"
         "Original Windows plugin by Jens Wollgarten (GPLv2)\n"
         "Ported from the macOS port's WebKit implementation.");
     gtk_alert_dialog_show(a, GTK_WINDOW(nppData.nppHandle));
@@ -2545,7 +2869,7 @@ static void registerToolbarIcon() {
     static std::string iconPath;
     iconPath = sResourcesDir + "/toolbar.png";
     npp(NPPM_ADDTOOLBARICON_FORDARKMODE,
-        (unsigned long)funcItem[0].cmdID, (long)(intptr_t)iconPath.c_str());
+        (unsigned long)funcItem[kCmdTogglePanel].cmdID, (long)(intptr_t)iconPath.c_str());
 }
 
 extern "C" NPP_EXPORT void setInfo(NppData data) {
@@ -2566,20 +2890,23 @@ extern "C" NPP_EXPORT void setInfo(NppData data) {
     // still consumes a cmdID, keeping indices aligned with the macOS build.
     auto addSep = [&]() { addItem("-", NULL); };
 
-    addItem("Toggle Markdown Panel",                togglePanel);        // 0
-    addSep();                                                            // 1
-    addItem("Synchronize with caret position",      syncWithCaretCmd);   // 2
-    addItem("Synchronize with first visible line",  syncWithFirstVisibleLineCmd); // 3
-    addSep();                                                            // 4
-    addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 5
-    addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 6
-    addSep();                                                            // 7
-    addItem("Settings",                             showSettingsCmd);    // 8
-    addItem("Help",                                 showHelpCmd);        // 9
-    addItem("About",                                showAboutCmd);       // 10
+    addItem("Toggle Markdown Panel",                togglePanel);        // 0 = kCmdTogglePanel
+    addItem("Toggle Outline",                       toggleOutlineCmd);   // 1 = kCmdToggleOutline
+    addSep();                                                            // 2
+    addItem("Synchronize with caret position",      syncWithCaretCmd);   // 3 = kCmdSyncCaret
+    addItem("Synchronize with first visible line",  syncWithFirstVisibleLineCmd); // 4 = kCmdSyncFirstVisible
+    addSep();                                                            // 5
+    addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 6
+    addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 7
+    addItem("Export to DOCX",                       exportCurrentToDocxCmd); // 8
+    addItem("Copy Formatted Document",              copyFormattedDocumentCmd); // 9
+    addSep();                                                            // 10
+    addItem("Settings",                             showSettingsCmd);    // 11
+    addItem("Help",                                 showHelpCmd);        // 12
+    addItem("About",                                showAboutCmd);       // 13
 
-    funcItem[2].init2Check = sSettings.syncWithCaret;
-    funcItem[3].init2Check = sSettings.syncWithFirstVisibleLine;
+    funcItem[kCmdSyncCaret].init2Check        = sSettings.syncWithCaret;
+    funcItem[kCmdSyncFirstVisible].init2Check = sSettings.syncWithFirstVisibleLine;
 }
 
 extern "C" NPP_EXPORT const char *getName(void) {
