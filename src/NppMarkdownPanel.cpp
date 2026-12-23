@@ -49,6 +49,7 @@ struct MarkdownSettings {
     bool syncWithCaret = true;
     bool syncWithFirstVisibleLine = true;
     bool allowAllExtensions = false;
+    bool supportFilesWithNoExt = false;      // preview unsaved/extensionless tabs (issue #474)
     std::string supportedExtensions = "md,mkd,mdwn,mdown,mdtxt,markdown,mmd";
     bool enableMermaid = false;
     bool enableSquared = false;              // render mermaid flowcharts in the "squared" style
@@ -151,7 +152,9 @@ static std::string getCurrentExtension() {
 static bool isSupportedExtension() {
     if (sSettings.allowAllExtensions) return true;
     std::string ext = getCurrentExtension();
-    if (ext.empty()) return false;
+    // Unsaved tabs ("new 1") and extensionless files have no extension;
+    // upstream Windows v0.9.1 gates these on their own setting (issue #133).
+    if (ext.empty()) return sSettings.supportFilesWithNoExt;
     if (ext[0] == '.') ext = ext.substr(1);
     for (auto &c : ext) c = tolower(c);
     std::string exts = sSettings.supportedExtensions;
@@ -817,6 +820,7 @@ static void loadSettings() {
         LOAD_BOOL(syncWithCaret,            "syncWithCaret");
         LOAD_BOOL(syncWithFirstVisibleLine, "syncWithFirstVisibleLine");
         LOAD_BOOL(allowAllExtensions,       "allowAllExtensions");
+        LOAD_BOOL(supportFilesWithNoExt,    "supportFilesWithNoExt");
         LOAD_BOOL(enableMermaid,            "enableMermaid");
         LOAD_BOOL(enableSquared,            "enableSquared");
         LOAD_BOOL(syncPreviewToEditor,      "syncPreviewToEditor");
@@ -851,6 +855,7 @@ static void saveSettings() {
     g_key_file_set_boolean(kf, "markdown", "syncWithCaret", sSettings.syncWithCaret);
     g_key_file_set_boolean(kf, "markdown", "syncWithFirstVisibleLine", sSettings.syncWithFirstVisibleLine);
     g_key_file_set_boolean(kf, "markdown", "allowAllExtensions", sSettings.allowAllExtensions);
+    g_key_file_set_boolean(kf, "markdown", "supportFilesWithNoExt", sSettings.supportFilesWithNoExt);
     g_key_file_set_string (kf, "markdown", "supportedExtensions", sSettings.supportedExtensions.c_str());
     g_key_file_set_boolean(kf, "markdown", "enableMermaid", sSettings.enableMermaid);
     g_key_file_set_boolean(kf, "markdown", "enableSquared", sSettings.enableSquared);
@@ -1855,7 +1860,7 @@ static void exportCurrentToPdfCmd()  { exportCurrentFile(true);  }
 static struct {
     GtkWidget *win;
     GtkWidget *zoom, *exts;
-    GtkWidget *chk_allext, *chk_autoshow, *chk_caret, *chk_firstline;
+    GtkWidget *chk_allext, *chk_noext, *chk_autoshow, *chk_caret, *chk_firstline;
     GtkWidget *chk_mermaid, *chk_squared, *chk_syncprev;
     GtkWidget *rad_boardroom, *rad_linen, *rad_blueprint;
 } sDlg;
@@ -1886,6 +1891,8 @@ static void on_settings_save(GtkButton *, gpointer) {
     sSettings.supportedExtensions = exts ? exts : "";
     sSettings.allowAllExtensions =
         gtk_check_button_get_active(GTK_CHECK_BUTTON(sDlg.chk_allext));
+    sSettings.supportFilesWithNoExt =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(sDlg.chk_noext));
     sSettings.autoShowPanel =
         gtk_check_button_get_active(GTK_CHECK_BUTTON(sDlg.chk_autoshow));
     sSettings.syncWithCaret =
@@ -1984,12 +1991,14 @@ static void showSettingsCmd() {
     }
 
     sDlg.chk_allext    = check("Allow all file extensions", sSettings.allowAllExtensions);
+    sDlg.chk_noext     = check("Enable preview for files without extension", sSettings.supportFilesWithNoExt);
     sDlg.chk_autoshow  = check("Automatically show panel for supported files", sSettings.autoShowPanel);
     sDlg.chk_caret     = check("Synchronize with caret position", sSettings.syncWithCaret);
     sDlg.chk_firstline = check("Synchronize with first visible line", sSettings.syncWithFirstVisibleLine);
     sDlg.chk_mermaid   = check("Enable Mermaid diagram rendering", sSettings.enableMermaid);
     sDlg.chk_squared   = check("Enable Squared flow diagrams", sSettings.enableSquared);
     gtk_box_append(GTK_BOX(vbox), sDlg.chk_allext);
+    gtk_box_append(GTK_BOX(vbox), sDlg.chk_noext);
     gtk_box_append(GTK_BOX(vbox), sDlg.chk_autoshow);
     gtk_box_append(GTK_BOX(vbox), sDlg.chk_caret);
     gtk_box_append(GTK_BOX(vbox), sDlg.chk_firstline);
