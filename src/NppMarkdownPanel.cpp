@@ -35,7 +35,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 static const char *PLUGIN_NAME = "Markdown Panel";
-static const int NB_FUNC = 14;
+static const int NB_FUNC = 16;
 static FuncItem funcItem[NB_FUNC];
 
 // Menu indices that are referenced from code (checkmarks, panel-restore
@@ -43,12 +43,28 @@ static FuncItem funcItem[NB_FUNC];
 enum {
     kCmdTogglePanel      = 0,
     kCmdToggleOutline    = 1,
-    kCmdSyncCaret        = 3,
-    kCmdSyncFirstVisible = 4,
+    kCmdEditInPreview    = 2,
+    kCmdSyncCaret        = 4,
+    kCmdSyncFirstVisible = 5,
 };
 static NppData nppData;
 
-static const int RENDER_DEBOUNCE_MS = 400;
+// Re-render debounce while typing, adaptive (idea from NppOmniMark's
+// AdaptiveDebouncer). NppOmniMark tiers by line count, but it renders
+// incrementally off the main thread; this plugin re-renders the whole
+// document, and that cost grows super-linearly. So the tier is chosen from
+// the MEASURED duration of the previous render of the same document: cheap
+// documents refresh almost immediately, expensive ones keep the original
+// 400 ms so typing never queues renders behind each other. Unknown cost
+// (first render after a tab switch) and diagram documents (mermaid/squared
+// re-run asynchronously on every render and would flicker) keep 400 ms.
+static const int RENDER_DEBOUNCE_MS       = 400;   // default / expensive / diagram docs
+static const int RENDER_DEBOUNCE_SMALL_MS = 40;    // last render < 60 ms
+static const int RENDER_DEBOUNCE_MED_MS   = 120;   // last render < 200 ms
+// Set by renderMarkdownDirect for the document it just rendered; reset on
+// buffer activation.
+static bool   sLastRenderHadDiagrams = false;
+static double sLastRenderMs          = -1;         // < 0 = unknown
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Settings
@@ -67,6 +83,15 @@ struct MarkdownSettings {
     std::string squaredTheme = "boardroom";  // boardroom | linen | blueprint
     bool syncPreviewToEditor = false;        // reverse sync: scrolling the preview scrolls the editor
     bool enableMath = true;                  // KaTeX math ($..$ / $$..$$), tokenizer-level
+    bool editInPreview = false;              // type in the preview, edits land in the source (mdnotepad harvest)
+    // PDF page setup (menu "PDF Page Setup…"). Empty paper name = never
+    // configured → the system default paper (locale default: A4/Letter).
+    // GTK divergence from macOS (NSPageLayout panel): a small plugin dialog
+    // persists the same fields; GTK4 has no stock page-setup dialog.
+    std::string pdfPaperName;                // GTK paper name, e.g. "iso_a4", "na_letter"
+    int pdfOrientation = 0;                  // 0 portrait, 1 landscape
+    int pdfScale = 100;                      // percent, 10..400
+    std::string pdfMargins = "standard";     // standard 0.5in | narrow 0.25in | wide 1in | none
 };
 
 static MarkdownSettings sSettings;
@@ -100,6 +125,17 @@ static intptr_t sRestoreScrollLine = -1;
 // Session-scoped outline (TOC) visibility — not persisted, Windows-plugin
 // parity. Re-applied to the page after every render via window._nmpOutlineShown.
 static bool sOutlineShown = false;
+
+// True while an edit made in the preview is being written into the editor —
+// the resulting SCN_MODIFIED must not schedule an echo re-render (the page
+// already shows the new text).
+static bool sApplyingPageEdit = false;
+
+// Scroll-sync trackers (documented in the scroll-sync section below; defined
+// here because the preview-edit write-back pre-updates them to stop
+// caret-move echoes).
+static intptr_t sLastCaretLine        = -1;
+static intptr_t sLastFirstVisibleLine = -1;
 static std::string sResourcesDir;
 static std::string sFullTemplate;
 
@@ -129,6 +165,7 @@ static void renderMarkdownDeferred();
 static std::string getEditorText();
 static std::string getEditorSelectionText();
 static void toggleOutlineCmd();
+static void editInPreviewCmd();
 static void copyFormattedDocumentCmd();
 // Preview → editor bridge (script-message callbacks)
 static void applyPreviewScrollToEditor(intptr_t docLine);
@@ -325,6 +362,7 @@ mark.npp-find.current { background: #ff9800; box-shadow: 0 0 0 2px rgba(255,152,
 
 static void buildTemplate() {
     std::string markedJS    = readFileToString(sResourcesDir + "/marked.min.js");
+    std::string perfJS      = readFileToString(sResourcesDir + "/nmp-perf.js");
     std::string purifyJS    = readFileToString(sResourcesDir + "/purify.min.js");
     std::string hljsJS      = readFileToString(sResourcesDir + "/highlight.min.js");
     std::string hljsLightCSS = readFileToString(sResourcesDir + "/hljs-github.css");
@@ -416,6 +454,11 @@ static void buildTemplate() {
 .footnotes { font-size: 85%; color: var(--color-blockquote); border-top: 1px solid var(--color-heading-border); margin-top: 24px; padding-top: 8px; }
 li > input[type="checkbox"] { cursor: pointer; }
 li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.4em; }
+/* Edit in Preview: no focus ring on the editable root; the pending paragraph
+   (made by Enter, not yet in the source) keeps a normal line height. */
+#content[contenteditable="true"] { outline: none; }
+#content[contenteditable="true"]:focus { outline: none; }
+p.md-pending { min-height: 1em; }
 /* Document outline (TOC) — fixed right-side panel, toggled from the menu. */
 #nmp-outline { position: fixed; top: 0; right: 0; bottom: 0; width: 230px; overflow-y: auto;
   background: var(--color-bg); border-left: 1px solid var(--color-border);
@@ -439,6 +482,20 @@ body.nmp-outline-shown { margin-left: 8px; margin-right: 242px; }
             " pre.squared-pending::after{content:\"Rendering diagram\\2026\";color:#888;font-style:italic;}</style>\n";
 
     html += "<script>\n" + markedJS + "\n</script>\n";
+    // JSC/YARR perf fixes: several of marked's anchored rules take
+    // O(remaining-source) to FAIL under JavaScriptCore (fine in V8, so
+    // upstream never sees it), which made parsing quadratic in document
+    // length (6000 lines ≈ 8 s). WebKitGTK is the same JSC engine, so the
+    // fix applies here 1:1. nmp-perf.js wraps them in sticky clones and
+    // defines the cheap inlineKatex.start() replacement installed below.
+    // Must run right after marked, before any marked.use().
+    // Missing file ⇒ preview still works, at the old quadratic speed.
+    if (!perfJS.empty()) {
+        html += "<script>\n" + perfJS + "\n</script>\n";
+    } else {
+        g_warning("[MarkdownPanel] WARNING: nmp-perf.js not found in %s — "
+                  "large documents will render slowly", sResourcesDir.c_str());
+    }
     if (!purifyJS.empty()) {
         html += "<script>\n" + purifyJS + "\n</script>\n";
     } else {
@@ -457,7 +514,12 @@ body.nmp-outline-shown { margin-left: 8px; margin-right: 242px; }
     if (!katexJS.empty() && !markedKatexJS.empty()) {
         html += "<script>\n" + katexJS + "\n</script>\n";
         html += "<script>\n" + markedKatexJS + "\n</script>\n";
-        html += "<script>try{marked.use(markedKatex({throwOnError:false}));}"
+        // __nmpFixKatexStart (nmp-perf.js) swaps the extension's start()
+        // hint for an O(1)-per-'$' scan before registration; the
+        // tokenizer — the actual decider — is untouched.
+        html += "<script>try{var __mk=markedKatex({throwOnError:false});"
+                "if(window.__nmpFixKatexStart)window.__nmpFixKatexStart(__mk);"
+                "marked.use(__mk);}"
                 "catch(e){console.error('[katex]',e);}</script>\n";
     }
     if (!markedFootnoteJS.empty()) {
@@ -465,6 +527,16 @@ body.nmp-outline-shown { margin-left: 8px; margin-right: 242px; }
         html += "<script>try{marked.use(markedFootnote());}"
                 "catch(e){console.error('[footnote]',e);}</script>\n";
     }
+    // Token capture for the scroll-sync blockMap + the edit engine.
+    // marked.parse() hands its final token array through this hook, so the
+    // page NEVER calls marked.lexer() itself: the footnote extension keeps
+    // per-document lexer state, and a standalone lexer call corrupts it —
+    // the NEXT parse then throws inside the footnoteRef tokenizer
+    // ("o.rawItems.filter"), which froze editing on any footnote document.
+    // Registered last so it sees the other extensions' processed tokens.
+    html += "<script>try{marked.use({hooks:{processAllTokens:function(t){"
+            "window.__nmpLastTokens=t;return t;}}});}"
+            "catch(e){console.error('[nmp-tokens]',e);}</script>\n";
 
     // The "squared" diagram engine, loaded as a file:// ES module from the
     // plugin resources (no network). Same mechanics as macOS: squared.js's own
@@ -529,6 +601,11 @@ window.renderDiagrams = function() {
 };
 
 function renderMarkdown(md) {
+  // Edit-in-preview: defer the render during IME composition (replacing the
+  // DOM now would destroy the composition) and capture the caret so a
+  // native-driven re-render keeps the editing position.
+  if (window.nmpEdit && nmpEdit.beforeRender(md)) return;
+
   var content = md;
   var frontmatter = '';
   if (md.startsWith('---\n') || md.startsWith('---\r\n')) {
@@ -549,6 +626,10 @@ function renderMarkdown(md) {
       '</div>\n';
   }
 
+  // The processAllTokens hook (registered at load) stashes the token array
+  // this parse used into window.__nmpLastTokens — blockMap and the edit
+  // engine consume it below instead of re-lexing (see the hook's comment).
+  window.__nmpLastTokens = null;
   html += marked.parse(content, {gfm: true, breaks: false});
 
   var blockIdx = 0;
@@ -602,7 +683,11 @@ function renderMarkdown(md) {
     });
   }
 
-  var newBlockMap = _buildBlockMap(md, content);
+  // Tokens captured from the parse above. NEVER call marked.lexer() here as
+  // a fallback — it corrupts the footnote extension's state (hook comment).
+  var _lexTokens = window.__nmpLastTokens;
+
+  var newBlockMap = _buildBlockMap(md, content, _lexTokens);
   var actualBlockCount = document.querySelectorAll('[id^="block-"]').length;
   if (newBlockMap.length === actualBlockCount && actualBlockCount > 0) {
     window._blockMap = newBlockMap;
@@ -628,6 +713,10 @@ function renderMarkdown(md) {
   if (window._searchQuery) {
     highlightMatches(window._searchQuery);
   }
+
+  // Edit-in-preview: rebuild the DOM↔source map for the fresh DOM and
+  // restore the caret (no-op while the feature is off).
+  if (window.nmpEdit) nmpEdit.afterRender(md, _lexTokens, content);
 }
 
 // ─────────────── GitHub alerts + task checkboxes ───────────────
@@ -736,7 +825,12 @@ function _clearHighlights() {
 function highlightMatches(query) {
   _clearHighlights();
   window._searchQuery = query || '';
-  if (!query) return 0;
+  if (!query) {
+    // Un-highlighting merged text nodes back — refresh the edit map's node
+    // references (they went stale when the <mark>s were inserted).
+    if (window.nmpEdit) nmpEdit.refreshNodes();
+    return 0;
+  }
 
   var re = new RegExp(_escRegex(query), 'gi');
   var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
@@ -790,12 +884,14 @@ function highlightMatches(query) {
     first.classList.add('current');
     first.scrollIntoView({block: 'center', inline: 'nearest'});
   }
+  // Highlighting split text nodes — refresh the edit map's node references.
+  if (window.nmpEdit) nmpEdit.refreshNodes();
   return count;
 }
 
 window._blockMap = [];
 
-function _buildBlockMap(md, content) {
+function _buildBlockMap(md, content, tokens) {
   var prefixLen = md.length - content.length;
   var contentStartLine = 0;
   if (prefixLen > 0) {
@@ -804,12 +900,7 @@ function _buildBlockMap(md, content) {
 
   var blockMap = [];
   var blockIdx = 0;
-  var tokens;
-  try {
-    tokens = marked.lexer(content);
-  } catch (e) {
-    return [];
-  }
+  if (!tokens) return [];
 
   var BLOCK_TYPES = {
     heading: 1, paragraph: 1, code: 1, list: 1,
@@ -897,6 +988,9 @@ function _resolveBlockTargetY(lineNo, bm, maxScroll) {
 
 var _scrollTimer = null;
 function scrollToLine(lineNo) {
+  // While the user is typing in the preview, caret-sync scrolls from the
+  // editor (echoes of our own edits) must not move the page under them.
+  if (window.nmpEdit && nmpEdit.isEditing()) return;
   if (!window._totalLines || window._totalLines <= 1) return;
   if (_scrollTimer) { clearTimeout(_scrollTimer); }
   _scrollTimer = setTimeout(function() {
@@ -1007,6 +1101,9 @@ window.addEventListener('scroll', function() {
 // falls back from "same occurrence" to "first occurrence in the block".
 document.addEventListener('dblclick', function() {
   if (!_bridge) return;
+  // While editable, a double-click selects a word for editing (e.g. Ctrl+B);
+  // jumping the editor selection around would fight that.
+  if (window.nmpEdit && nmpEdit.isActive()) return;
   var sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
   var word = sel.toString().trim();
@@ -1085,9 +1182,18 @@ if (typeof mermaid !== 'undefined') {
 </head>
 <body>
 <div id="content"><p style="color: #888; font-style: italic;">Markdown preview will appear here...</p></div>
-</body>
-</html>
 )HTML";
+
+    // Edit-in-preview engine (adapted from mdnotepad, MIT). Loaded after
+    // #content exists; inert until a render arrives with _nmpEditable=1.
+    std::string editJS = readFileToString(sResourcesDir + "/nmp-edit.js");
+    if (!editJS.empty()) {
+        html += "<script>\n" + editJS + "\n</script>\n";
+    } else if (sSettings.editInPreview) {
+        g_warning("[MarkdownPanel] ERROR: nmp-edit.js not found in %s — "
+                  "Edit in Preview unavailable", sResourcesDir.c_str());
+    }
+    html += "</body>\n</html>\n";
 
     sFullTemplate = html;
 }
@@ -1121,6 +1227,18 @@ static void loadSettings() {
         LOAD_BOOL(allowAllExtensions,       "allowAllExtensions");
         LOAD_BOOL(supportFilesWithNoExt,    "supportFilesWithNoExt");
         LOAD_BOOL(enableMath,               "enableMath");
+        LOAD_BOOL(editInPreview,            "editInPreview");
+        {
+            gchar *s2 = g_key_file_get_string(kf, "markdown", "pdfPaperName", NULL);
+            if (s2) { sSettings.pdfPaperName = s2; g_free(s2); }
+            GError *ge = NULL;
+            int v = g_key_file_get_integer(kf, "markdown", "pdfOrientation", &ge);
+            if (!ge) sSettings.pdfOrientation = (v == 1) ? 1 : 0; else g_clear_error(&ge);
+            v = g_key_file_get_integer(kf, "markdown", "pdfScale", &ge);
+            if (!ge) sSettings.pdfScale = (v < 10) ? 10 : (v > 400) ? 400 : v; else g_clear_error(&ge);
+            s2 = g_key_file_get_string(kf, "markdown", "pdfMargins", NULL);
+            if (s2) { sSettings.pdfMargins = s2; g_free(s2); }
+        }
         LOAD_BOOL(enableMermaid,            "enableMermaid");
         LOAD_BOOL(enableSquared,            "enableSquared");
         LOAD_BOOL(syncPreviewToEditor,      "syncPreviewToEditor");
@@ -1157,6 +1275,11 @@ static void saveSettings() {
     g_key_file_set_boolean(kf, "markdown", "allowAllExtensions", sSettings.allowAllExtensions);
     g_key_file_set_boolean(kf, "markdown", "supportFilesWithNoExt", sSettings.supportFilesWithNoExt);
     g_key_file_set_boolean(kf, "markdown", "enableMath", sSettings.enableMath);
+    g_key_file_set_boolean(kf, "markdown", "editInPreview", sSettings.editInPreview);
+    g_key_file_set_string (kf, "markdown", "pdfPaperName", sSettings.pdfPaperName.c_str());
+    g_key_file_set_integer(kf, "markdown", "pdfOrientation", sSettings.pdfOrientation);
+    g_key_file_set_integer(kf, "markdown", "pdfScale", sSettings.pdfScale);
+    g_key_file_set_string (kf, "markdown", "pdfMargins", sSettings.pdfMargins.c_str());
     g_key_file_set_string (kf, "markdown", "supportedExtensions", sSettings.supportedExtensions.c_str());
     g_key_file_set_boolean(kf, "markdown", "enableMermaid", sSettings.enableMermaid);
     g_key_file_set_boolean(kf, "markdown", "enableSquared", sSettings.enableSquared);
@@ -1431,6 +1554,72 @@ static GtkWidget *panelButton(const char *icon, const char *tooltip,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Edit in Preview: the page posts the WHOLE new document after an edit made
+// in the preview (mdnotepad's design, MIT). Only the bytes that differ from
+// the editor's text are replaced, as one undo step, so the caret, folding,
+// bookmarks and the undo history of the rest stay as they are. The page has
+// already rendered the new text, so the resulting SCN_MODIFIED is suppressed
+// (sApplyingPageEdit) and sLastRenderedText is primed to match.
+// ─────────────────────────────────────────────────────────────────────────────
+static void applyPageEditFromPreview(const char *newText) {
+    if (!sSettings.editInPreview || !sPanelVisible || !newText) return;
+    if (!isSupportedExtension()) return;        // stale page state — never apply
+    void *h = getCurScintilla();
+    if (!h) return;
+    if (sci(h, SCI_GETREADONLY)) {
+        // The page already shows the edit; put the editor's text back.
+        sLastRenderedText.clear();
+        renderMarkdownDeferred();
+        return;
+    }
+    intptr_t docLen = sci(h, SCI_GETLENGTH);
+    if (docLen > 5 * 1024 * 1024) return;       // render path never fed this doc to the page
+
+    std::string next(newText);
+    if (next.size() > 8 * 1024 * 1024) return;
+    std::string current = getEditorText();
+
+    size_t limit = current.size() < next.size() ? current.size() : next.size();
+    size_t prefix = 0;
+    while (prefix < limit && current[prefix] == next[prefix]) ++prefix;
+    size_t suffix = 0;
+    while (suffix < limit - prefix &&
+           current[current.size() - 1 - suffix] == next[next.size() - 1 - suffix]) ++suffix;
+    // Documents are UTF-8 here — never split a multi-byte sequence.
+    auto continuation = [](const std::string &s, size_t i) {
+        return i < s.size() && ((unsigned char)s[i] & 0xC0) == 0x80;
+    };
+    while (prefix > 0 && (continuation(current, prefix) || continuation(next, prefix))) --prefix;
+    while (suffix > 0 && (continuation(current, current.size() - suffix) ||
+                          continuation(next, next.size() - suffix))) --suffix;
+
+    size_t removeEnd = current.size() - suffix;
+    size_t insertLength = next.size() - suffix - prefix;
+    if (prefix == removeEnd && insertLength == 0) return;
+
+    // The page already shows the new text: cancel any pending render and make
+    // the dedup check treat it as rendered.
+    if (sPendingRender) { g_source_remove(sPendingRender); sPendingRender = 0; }
+    sApplyingPageEdit = true;
+    sci(h, SCI_BEGINUNDOACTION);
+    sci(h, SCI_SETTARGETSTART, (uintptr_t)prefix);
+    sci(h, SCI_SETTARGETEND, (uintptr_t)removeEnd);
+    sci(h, SCI_REPLACETARGET, (uintptr_t)insertLength, (intptr_t)(next.data() + prefix));
+    sci(h, SCI_ENDUNDOACTION);
+    sci(h, SCI_GOTOPOS, (uintptr_t)(prefix + insertLength));  // show the edited place
+    sApplyingPageEdit = false;
+    sLastRenderedText = next;
+
+    // Pre-update the sync trackers with what the next SCN_UPDATEUI will see,
+    // so the caret move above is not echoed into the preview as a scroll.
+    intptr_t pos = sci(h, SCI_GETCURRENTPOS);
+    sLastCaretLine = sci(h, SCI_LINEFROMPOSITION, (uintptr_t)pos);
+    intptr_t fv = sci(h, SCI_GETFIRSTVISIBLELINE);
+    sLastFirstVisibleLine = sci(h, SCI_DOCLINEFROMVISIBLE, (uintptr_t)fv);
+    if (!sCurrentFilePath.empty()) sScrollMemory[sCurrentFilePath] = sLastCaretLine;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // JS → native bridge. The template posts to window.webkit.messageHandlers.
 // nppmd (the SAME JS surface WebKitGTK exposes for a registered script-message
 // handler); the signal delivers a JSCValue on the main thread. Two message
@@ -1478,6 +1667,30 @@ static void on_script_message(WebKitUserContentManager *, JSCValue *value, gpoin
         if (dv) g_object_unref(dv);
         if (data) insertDroppedImage(data);
         g_free(data);
+    } else if (g_strcmp0(type, "edit") == 0) {
+        JSCValue *tv2 = jsc_value_object_get_property(value, "text");
+        gchar *text = (tv2 && jsc_value_is_string(tv2)) ? jsc_value_to_string(tv2) : NULL;
+        if (tv2) g_object_unref(tv2);
+        if (text) applyPageEditFromPreview(text);
+        g_free(text);
+    } else if (g_strcmp0(type, "undo") == 0 || g_strcmp0(type, "redo") == 0) {
+        if (sSettings.editInPreview && sPanelVisible) {
+            void *h = getCurScintilla();
+            if (h) sci(h, g_strcmp0(type, "undo") == 0 ? SCI_UNDO : SCI_REDO);
+            // SCN_MODIFIED re-renders (debounced); the page keeps its caret.
+        }
+    } else if (g_strcmp0(type, "editState") == 0) {
+        intptr_t en = 0, ok = 0;
+        JSCValue *ev = jsc_value_object_get_property(value, "enabled");
+        if (ev) { en = jsc_value_to_boolean(ev); g_object_unref(ev); }
+        JSCValue *mv = jsc_value_object_get_property(value, "mapOk");
+        if (mv) { ok = jsc_value_to_boolean(mv); g_object_unref(mv); }
+        JSCValue *rv = jsc_value_object_get_property(value, "reason");
+        gchar *reason = (rv && jsc_value_is_string(rv)) ? jsc_value_to_string(rv) : NULL;
+        if (rv) g_object_unref(rv);
+        g_message("[MarkdownPanel] Edit in Preview: enabled=%d mapOk=%d%s%s",
+                  (int)en, (int)ok, ok ? "" : " reason=", ok ? "" : (reason ? reason : ""));
+        g_free(reason);
     } else if (g_strcmp0(type, "wordTap") == 0) {
         intptr_t s = 0, e = 0, occ = 0;
         JSCValue *wv = jsc_value_object_get_property(value, "word");
@@ -1722,7 +1935,10 @@ static void renderMarkdownDirect() {
         runJS(sWebView,
             "document.getElementById('content').innerHTML = "
             "'<p style=\"color:#888;font-style:italic;\">Current file is not a Markdown file.</p>';"
-            "if (typeof _buildOutline === 'function') _buildOutline();");
+            "if (typeof _buildOutline === 'function') _buildOutline();"
+            // The edit map (if any) now points at detached nodes — drop it.
+            "window._nmpEditable = 0;"
+            "if (window.nmpEdit) nmpEdit.afterRender('', null, '');");
         return;
     }
 
@@ -1737,6 +1953,12 @@ static void renderMarkdownDirect() {
     if (ext == "mmd")
         text = "```mermaid\n" + text + "\n```\n";
 
+    // Debounce tiering input: does this document draw diagrams? (A mermaid
+    // fence opener — ``` or ~~~, any indentation — with an engine enabled.)
+    sLastRenderHadDiagrams = (sSettings.enableMermaid || sSettings.enableSquared) &&
+                             (text.find("```mermaid") != std::string::npos ||
+                              text.find("~~~mermaid") != std::string::npos);
+
     // File path changed → the temp HTML must move next to the new file for
     // relative images; full reload, then render once the template is back.
     std::string newPath = getCurrentFilePath();
@@ -1746,8 +1968,17 @@ static void renderMarkdownDirect() {
         return;   // on_load_changed(FINISHED) re-enters renderMarkdownDirect
     }
 
+    // Edit-in-preview flags: .mmd files are rendered as one diagram (no
+    // text to map), so they stay read-only even with the setting on. The
+    // editor's EOL mode shapes line breaks typed in the preview.
+    int editable = (sSettings.editInPreview && ext != "mmd") ? 1 : 0;
+    int eolMode = 2; // SC_EOL_LF
+    if (void *eh = getCurScintilla()) eolMode = (int)sci(eh, SCI_GETEOLMODE);
+
     std::string js = "window._imgGen=" + std::to_string(sImageGeneration) +
                      "; window._nmpOutlineShown=" + (sOutlineShown ? "1" : "0") +
+                     "; window._nmpEditable=" + std::to_string(editable) +
+                     "; window._nmpEolMode=" + std::to_string(eolMode) +
                      "; renderMarkdown(" + jsonEscape(text) + ");";
     // Buffer switch with a remembered position: re-apply it now that the new
     // document's DOM (and blockMap) exist. renderMarkdown() is synchronous,
@@ -1758,7 +1989,21 @@ static void renderMarkdownDirect() {
         js += " scrollToLine(" + std::to_string(sRestoreScrollLine) + ");";
         sRestoreScrollLine = -1;
     }
-    runJS(sWebView, js);
+    // Wall time of the render (incl. any queueing in the web process) drives
+    // the adaptive debounce. Only kept if the document is still the one this
+    // render was for.
+    struct RenderTiming { gint64 start; std::string path; };
+    auto *rt = new RenderTiming{ g_get_monotonic_time(), sCurrentFilePath };
+    webkit_web_view_evaluate_javascript(sWebView, js.c_str(), -1, NULL, NULL, NULL,
+        +[](GObject *src, GAsyncResult *res, gpointer u) {
+            auto *rt = (RenderTiming *)u;
+            JSCValue *v = webkit_web_view_evaluate_javascript_finish(
+                WEBKIT_WEB_VIEW(src), res, NULL);
+            if (v) g_object_unref(v);
+            if (rt->path == sCurrentFilePath)
+                sLastRenderMs = (g_get_monotonic_time() - rt->start) / 1000.0;
+            delete rt;
+        }, rt);
 }
 
 static gboolean deferredRenderCb(gpointer) {
@@ -1771,15 +2016,20 @@ static void renderMarkdownDeferred() {
     if (sExporting) return;
     if (!sPanelVisible) return;
     if (sPendingRender) g_source_remove(sPendingRender);
-    sPendingRender = g_timeout_add(RENDER_DEBOUNCE_MS, deferredRenderCb, NULL);
+    int delayMs = RENDER_DEBOUNCE_MS;
+    if (!sLastRenderHadDiagrams && sLastRenderMs >= 0) {
+        if (sLastRenderMs < 60.0)       delayMs = RENDER_DEBOUNCE_SMALL_MS;
+        else if (sLastRenderMs < 200.0) delayMs = RENDER_DEBOUNCE_MED_MS;
+    }
+    sPendingRender = g_timeout_add(delayMs, deferredRenderCb, NULL);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Scroll synchronization (logic identical to the macOS build)
 // ═══════════════════════════════════════════════════════════════════════════
 
-static intptr_t sLastCaretLine        = -1;
-static intptr_t sLastFirstVisibleLine = -1;
+// (sLastCaretLine / sLastFirstVisibleLine are defined near the top of the
+// file — the preview-edit write-back needs them too.)
 static intptr_t sPendingScrollLine    = -1;
 
 static gboolean scrollFlushCb(gpointer) {
@@ -1983,6 +2233,18 @@ static void toggleOutlineCmd() {
     }
 }
 
+// Edit in Preview (mdnotepad harvest): persisted toggle, default off. The
+// re-render pushes the new _nmpEditable flag to the page, which turns the
+// contenteditable machinery on/off.
+static void editInPreviewCmd() {
+    sSettings.editInPreview = !sSettings.editInPreview;
+    saveSettings();
+    npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[kCmdEditInPreview].cmdID,
+        sSettings.editInPreview ? 1 : 0);
+    sLastRenderedText.clear();   // force the next render through the dedup gate
+    if (sPanelVisible) renderMarkdownDeferred();
+}
+
 static void syncWithCaretCmd() {
     sSettings.syncWithCaret = !sSettings.syncWithCaret;
     npp(NPPM_SETMENUITEMCHECK, (unsigned long)funcItem[kCmdSyncCaret].cmdID,
@@ -2046,7 +2308,135 @@ static void printMarkdownPreview() {
     g_object_unref(op);
 }
 
-// US-Letter, 0.5" margins — same geometry as the macOS writePaginatedPdf.
+// ─────────────────────────────────────────────────────────────────────────────
+// PDF page setup (macOS 815660e). macOS opens the native NSPageLayout panel;
+// GTK4 has no stock page-setup dialog, so a small plugin dialog persists the
+// same fields (paper, orientation, scale, margins preset). Never configured →
+// the system default paper (locale default: A4 in metric locales, US Letter
+// in the US) instead of the old hardcoded US Letter. Print is unchanged.
+// ─────────────────────────────────────────────────────────────────────────────
+static double pdfMarginPoints(const std::string &preset) {
+    if (preset == "narrow") return 18.0;   // 0.25 in
+    if (preset == "wide")   return 72.0;   // 1 in
+    if (preset == "none")   return 0.0;
+    return 36.0;                           // "standard" (and anything unknown): 0.5 in
+}
+
+// A fresh GtkPageSetup carrying the persisted PDF page setup.
+static GtkPageSetup *pdfPageSetupFromSettings() {
+    GtkPageSetup *setup = gtk_page_setup_new();
+    GtkPaperSize *paper = sSettings.pdfPaperName.empty()
+        ? gtk_paper_size_new(gtk_paper_size_get_default())
+        : gtk_paper_size_new(sSettings.pdfPaperName.c_str());
+    gtk_page_setup_set_paper_size(setup, paper);
+    gtk_paper_size_free(paper);
+    gtk_page_setup_set_orientation(setup, sSettings.pdfOrientation == 1
+        ? GTK_PAGE_ORIENTATION_LANDSCAPE : GTK_PAGE_ORIENTATION_PORTRAIT);
+    double m = pdfMarginPoints(sSettings.pdfMargins);
+    gtk_page_setup_set_top_margin   (setup, m, GTK_UNIT_POINTS);
+    gtk_page_setup_set_bottom_margin(setup, m, GTK_UNIT_POINTS);
+    gtk_page_setup_set_left_margin  (setup, m, GTK_UNIT_POINTS);
+    gtk_page_setup_set_right_margin (setup, m, GTK_UNIT_POINTS);
+    return setup;
+}
+
+// Menu: "PDF Page Setup…" — edit + persist the PDF page setup.
+static struct {
+    GtkWidget *win;
+    GtkWidget *paper, *landscape, *scale, *margins;
+} sPdfDlg;
+
+static const char *kPdfPaperNames[]  = { "", "na_letter", "iso_a4", "na_legal",
+                                         "iso_a5", "na_ledger", "na_executive" };
+static const char *kPdfPaperTitles[] = { "System default", "US Letter", "A4", "US Legal",
+                                         "A5", "Tabloid / Ledger", "Executive", NULL };
+static const char *kPdfMarginKeys[]  = { "standard", "narrow", "wide", "none" };
+static const char *kPdfMarginTitles[] = { "Standard (0.5 in)", "Narrow (0.25 in)",
+                                          "Wide (1 in)", "None", NULL };
+
+static void on_pdf_setup_save(GtkButton *, gpointer) {
+    guint pi = gtk_drop_down_get_selected(GTK_DROP_DOWN(sPdfDlg.paper));
+    if (pi < G_N_ELEMENTS(kPdfPaperNames)) sSettings.pdfPaperName = kPdfPaperNames[pi];
+    sSettings.pdfOrientation =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(sPdfDlg.landscape)) ? 1 : 0;
+    int sc = (int)gtk_spin_button_get_value(GTK_SPIN_BUTTON(sPdfDlg.scale));
+    sSettings.pdfScale = (sc < 10) ? 10 : (sc > 400) ? 400 : sc;
+    guint mi = gtk_drop_down_get_selected(GTK_DROP_DOWN(sPdfDlg.margins));
+    if (mi < G_N_ELEMENTS(kPdfMarginKeys)) sSettings.pdfMargins = kPdfMarginKeys[mi];
+    saveSettings();
+    g_message("[MarkdownPanel] PDF page setup: paper=%s orientation=%s scale=%d%% margins=%s",
+              sSettings.pdfPaperName.empty() ? "(system default)" : sSettings.pdfPaperName.c_str(),
+              sSettings.pdfOrientation ? "landscape" : "portrait",
+              sSettings.pdfScale, sSettings.pdfMargins.c_str());
+    gtk_window_destroy(GTK_WINDOW(sPdfDlg.win));
+}
+
+static void pdfPageSetupCmd() {
+    if (sPdfDlg.win) { gtk_window_present(GTK_WINDOW(sPdfDlg.win)); return; }
+    sPdfDlg.win = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(sPdfDlg.win), "PDF Page Setup");
+    gtk_window_set_modal(GTK_WINDOW(sPdfDlg.win), TRUE);
+    gtk_window_set_resizable(GTK_WINDOW(sPdfDlg.win), FALSE);
+    gtk_window_set_transient_for(GTK_WINDOW(sPdfDlg.win), GTK_WINDOW(nppData.nppHandle));
+    g_signal_connect(sPdfDlg.win, "destroy",
+                     G_CALLBACK(+[](GtkWidget *, gpointer) { sPdfDlg.win = NULL; }), NULL);
+
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(vbox, 14); gtk_widget_set_margin_end(vbox, 14);
+    gtk_widget_set_margin_top(vbox, 14);   gtk_widget_set_margin_bottom(vbox, 14);
+    gtk_window_set_child(GTK_WINDOW(sPdfDlg.win), vbox);
+
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_append(GTK_BOX(row), gtk_label_new("Paper size:"));
+    sPdfDlg.paper = gtk_drop_down_new_from_strings(kPdfPaperTitles);
+    guint sel = 0;
+    for (guint i = 0; i < G_N_ELEMENTS(kPdfPaperNames); i++)
+        if (sSettings.pdfPaperName == kPdfPaperNames[i]) { sel = i; break; }
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(sPdfDlg.paper), sel);
+    gtk_box_append(GTK_BOX(row), sPdfDlg.paper);
+    gtk_box_append(GTK_BOX(vbox), row);
+
+    sPdfDlg.landscape = gtk_check_button_new_with_label("Landscape orientation");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(sPdfDlg.landscape),
+                                sSettings.pdfOrientation == 1);
+    gtk_box_append(GTK_BOX(vbox), sPdfDlg.landscape);
+
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_append(GTK_BOX(row), gtk_label_new("Scale (%):"));
+    sPdfDlg.scale = gtk_spin_button_new_with_range(10, 400, 5);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(sPdfDlg.scale), sSettings.pdfScale);
+    gtk_box_append(GTK_BOX(row), sPdfDlg.scale);
+    gtk_box_append(GTK_BOX(vbox), row);
+
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_append(GTK_BOX(row), gtk_label_new("PDF margins:"));
+    sPdfDlg.margins = gtk_drop_down_new_from_strings(kPdfMarginTitles);
+    sel = 0;
+    for (guint i = 0; i < G_N_ELEMENTS(kPdfMarginKeys); i++)
+        if (sSettings.pdfMargins == kPdfMarginKeys[i]) { sel = i; break; }
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(sPdfDlg.margins), sel);
+    gtk_box_append(GTK_BOX(row), sPdfDlg.margins);
+    gtk_box_append(GTK_BOX(vbox), row);
+
+    GtkWidget *btnRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(btnRow, GTK_ALIGN_END);
+    GtkWidget *okBtn = gtk_button_new_with_label("Save");
+    gtk_widget_add_css_class(okBtn, "suggested-action");
+    GtkWidget *cancelBtn = gtk_button_new_with_label("Cancel");
+    g_signal_connect(okBtn, "clicked", G_CALLBACK(on_pdf_setup_save), NULL);
+    g_signal_connect(cancelBtn, "clicked",
+                     G_CALLBACK(+[](GtkButton *, gpointer) {
+                         gtk_window_destroy(GTK_WINDOW(sPdfDlg.win));
+                     }), NULL);
+    gtk_box_append(GTK_BOX(btnRow), okBtn);
+    gtk_box_append(GTK_BOX(btnRow), cancelBtn);
+    gtk_box_append(GTK_BOX(vbox), btnRow);
+
+    gtk_window_present(GTK_WINDOW(sPdfDlg.win));
+}
+
+// US-Letter, 0.5" margins — the PRINT dialog's seed (print is unchanged by
+// the PDF page setup, macOS parity).
 static GtkPageSetup *letterPageSetup() {
     GtkPageSetup *setup = gtk_page_setup_new();
     GtkPaperSize *letter = gtk_paper_size_new(GTK_PAPER_NAME_LETTER);
@@ -2094,9 +2484,11 @@ static bool writePaginatedPdf(WebKitWebView *view, const std::string &destPath) 
     gchar *uri = g_filename_to_uri(destPath.c_str(), NULL, NULL);
     gtk_print_settings_set(ps, GTK_PRINT_SETTINGS_OUTPUT_URI, uri);
     g_free(uri);
+    gtk_print_settings_set_scale(ps, (double)sSettings.pdfScale);   // percent
     webkit_print_operation_set_print_settings(op, ps);
 
-    GtkPageSetup *setup = letterPageSetup();
+    // The persisted PDF page setup (paper, orientation, margins).
+    GtkPageSetup *setup = pdfPageSetupFromSettings();
     webkit_print_operation_set_page_setup(op, setup);
 
     sPrintDone = false; sPrintOK = false;
@@ -2218,7 +2610,19 @@ static const char *kExportInlineHtmlJS =
     "window.__nppExportHtml = null;"
     "(async () => { try {"
     "  const clone = document.documentElement.cloneNode(true);"
-    "  clone.querySelectorAll('script, #nmp-outline').forEach(s => s.remove());"
+    // <link> elements are never ours (the template has none; DOMPurify strips
+    // them from content): the squared engine injects modulepreload links to
+    // its file:// chunks (local paths!) and a Google Fonts stylesheet.
+    "  clone.querySelectorAll('script, link, #nmp-outline').forEach(s => s.remove());"
+    // No math in the exported content → drop the KaTeX stylesheet (its
+    // @font-face rules point at the plugin's font files; see
+    // inlineExportFileURLs for the math case).
+    "  if (!clone.querySelector('#content .katex')) {"
+    "    clone.querySelectorAll('style').forEach(st => {"
+    "      const t = st.textContent || '';"
+    "      if (t.indexOf('@font-face') >= 0 && t.indexOf('KaTeX_') >= 0) st.remove();"
+    "    });"
+    "  }"
     "  const imgs = Array.from(clone.querySelectorAll('img'));"
     "  for (const img of imgs) { try {"
     "    const s = img.getAttribute('src');"
@@ -2327,6 +2731,83 @@ static bool exportRenderAndSettle(const std::string &text) {
     return true;   // proceed to capture even if diagrams didn't fully settle
 }
 
+// Make an exported HTML string self-contained and free of local paths: every
+// CSS url(file:…) — in practice the KaTeX @font-face sources, which the
+// template rewrites to absolute file:// URLs of the plugin's font folder —
+// becomes a data: URI when it names an existing file inside the plugin's
+// resources dir, and an inert url(data:,) otherwise (the vendored fonts are
+// woff2-only, so the woff/ttf fallbacks never existed). Read natively: the
+// export WebView's read-access scope is the document's folder, so an in-page
+// fetch of the fonts would be refused. Without this, every HTML export
+// carried the user's home path and rendered formulas in fallback fonts on
+// any other machine (macOS bead nppmac-7dw).
+static std::string inlineExportFileURLs(const std::string &html) {
+    static GRegex *re = NULL;
+    if (!re) {
+        re = g_regex_new("url\\(\\s*([\"']?)(file:[^)\"']+)\\1\\s*\\)",
+                         (GRegexCompileFlags)0, (GRegexMatchFlags)0, NULL);
+    }
+    if (!re || html.empty()) return html;
+
+    static const std::map<std::string, std::string> mimeByExt = {
+        { "woff2", "font/woff2" }, { "woff", "font/woff" },
+        { "ttf", "font/ttf" }, { "otf", "font/otf" },
+        { "png", "image/png" }, { "svg", "image/svg+xml" }, { "gif", "image/gif" },
+        { "jpg", "image/jpeg" }, { "jpeg", "image/jpeg" }, { "webp", "image/webp" },
+    };
+    std::string resPrefix = sResourcesDir + "/";
+    std::map<std::string, std::string> cache;
+    std::string out;
+    out.reserve(html.size());
+    size_t last = 0, inlined = 0, neutralized = 0;
+
+    GMatchInfo *mi = NULL;
+    g_regex_match_full(re, html.c_str(), (gssize)html.size(), 0,
+                       (GRegexMatchFlags)0, &mi, NULL);
+    while (mi && g_match_info_matches(mi)) {
+        gint mstart = 0, mend = 0, ustart = 0, uend = 0;
+        g_match_info_fetch_pos(mi, 0, &mstart, &mend);
+        g_match_info_fetch_pos(mi, 2, &ustart, &uend);
+        out.append(html, last, (size_t)mstart - last);
+        std::string urlStr = html.substr((size_t)ustart, (size_t)(uend - ustart));
+        auto hit = cache.find(urlStr);
+        std::string rep;
+        if (hit != cache.end()) {
+            rep = hit->second;
+        } else {
+            gchar *path = g_filename_from_uri(urlStr.c_str(), NULL, NULL);
+            if (path && g_str_has_prefix(path, resPrefix.c_str()) &&
+                g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+                const char *dot = strrchr(path, '.');
+                std::string extL = dot ? dot + 1 : "";
+                for (auto &c : extL) c = tolower(c);
+                auto mm = mimeByExt.find(extL);
+                gchar *contents = NULL; gsize clen = 0;
+                if (mm != mimeByExt.end() &&
+                    g_file_get_contents(path, &contents, &clen, NULL) && clen) {
+                    gchar *b64 = g_base64_encode((const guchar *)contents, clen);
+                    rep = "url(data:" + mm->second + ";base64," + b64 + ")";
+                    g_free(b64);
+                    inlined++;
+                }
+                g_free(contents);
+            }
+            g_free(path);
+            if (rep.empty()) { rep = "url(data:,)"; neutralized++; }
+            cache[urlStr] = rep;
+        }
+        out += rep;
+        last = (size_t)mend;
+        g_match_info_next(mi, NULL);
+    }
+    if (mi) g_match_info_free(mi);
+    if (last == 0) return html;   // no file: URLs at all
+    out.append(html, last, std::string::npos);
+    g_message("[MarkdownPanel] HTML export: inlined %zu local resource(s), neutralized %zu missing.",
+              inlined, neutralized);
+    return out;
+}
+
 static bool exportCaptureHtml(const std::string &destPath) {
     EvalResult kick = evalSync(sExportWebView, kExportInlineHtmlJS, 10.0);
     if (!kick.done) return false;
@@ -2336,8 +2817,9 @@ static bool exportCaptureHtml(const std::string &destPath) {
         EvalResult r = evalSync(sExportWebView,
             "window.__nppExportHtml === null ? '' : window.__nppExportHtml", 5.0);
         if (r.done && !r.str.empty()) {
-            return g_file_set_contents(destPath.c_str(), r.str.c_str(),
-                                       (gssize)r.str.size(), NULL);
+            std::string html = inlineExportFileURLs(r.str);
+            return g_file_set_contents(destPath.c_str(), html.c_str(),
+                                       (gssize)html.size(), NULL);
         }
         g_main_context_iteration(NULL, FALSE);
         g_usleep(50000);
@@ -2798,6 +3280,7 @@ static void showAboutCmd() {
         "- Math rendering with KaTeX ($…$, $$…$$)\n"
         "- GitHub alerts ([!NOTE], [!TIP], …) and footnotes\n"
         "- Clickable task checkboxes (updates the source)\n"
+        "- Edit in Preview: type in the preview, the source updates\n"
         "- Drop or paste images into the preview\n"
         "- Click local .md links to open them in the editor\n"
         "- Relative image support\n"
@@ -2810,7 +3293,8 @@ static void showAboutCmd() {
         "- Mermaid diagram support (optional)\n\n"
         "Rendering: marked.js + KaTeX + highlight.js in WebKitGTK\n"
         "DOCX: docx.iife.js (MIT); outline/selection export/formatted copy\n"
-        "adapted from Markdown_with_Mermaid (MIT, Artyom Nikiforov)\n\n"
+        "adapted from Markdown_with_Mermaid (MIT, Artyom Nikiforov);\n"
+        "Edit in Preview adapted from MD Notepad (MIT, aideakit)\n\n"
         "Original Windows plugin by Jens Wollgarten (GPLv2)\n"
         "Ported from the macOS port's WebKit implementation.");
     gtk_alert_dialog_show(a, GTK_WINDOW(nppData.nppHandle));
@@ -2892,19 +3376,23 @@ extern "C" NPP_EXPORT void setInfo(NppData data) {
 
     addItem("Toggle Markdown Panel",                togglePanel);        // 0 = kCmdTogglePanel
     addItem("Toggle Outline",                       toggleOutlineCmd);   // 1 = kCmdToggleOutline
-    addSep();                                                            // 2
-    addItem("Synchronize with caret position",      syncWithCaretCmd);   // 3 = kCmdSyncCaret
-    addItem("Synchronize with first visible line",  syncWithFirstVisibleLineCmd); // 4 = kCmdSyncFirstVisible
-    addSep();                                                            // 5
-    addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 6
-    addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 7
-    addItem("Export to DOCX",                       exportCurrentToDocxCmd); // 8
-    addItem("Copy Formatted Document",              copyFormattedDocumentCmd); // 9
-    addSep();                                                            // 10
-    addItem("Settings",                             showSettingsCmd);    // 11
-    addItem("Help",                                 showHelpCmd);        // 12
-    addItem("About",                                showAboutCmd);       // 13
+    addItem("Edit in Preview",                      editInPreviewCmd);   // 2 = kCmdEditInPreview
+    addSep();                                                            // 3
+    addItem("Synchronize with caret position",      syncWithCaretCmd);   // 4 = kCmdSyncCaret
+    addItem("Synchronize with first visible line",  syncWithFirstVisibleLineCmd); // 5 = kCmdSyncFirstVisible
+    addSep();                                                            // 6
+    addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 7
+    addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 8
+    addItem("PDF Page Setup…",                      pdfPageSetupCmd);        // 9
+    addItem("Export to DOCX",                       exportCurrentToDocxCmd); // 10
+    addItem("Copy Formatted Document",              copyFormattedDocumentCmd); // 11
+    addSep();                                                            // 12
+    addItem("Settings",                             showSettingsCmd);    // 13
+    addItem("Help",                                 showHelpCmd);        // 14
+    addItem("About",                                showAboutCmd);       // 15
 
+    // Initial checkmarks for the toggles.
+    funcItem[kCmdEditInPreview].init2Check    = sSettings.editInPreview;
     funcItem[kCmdSyncCaret].init2Check        = sSettings.syncWithCaret;
     funcItem[kCmdSyncFirstVisible].init2Check = sSettings.syncWithFirstVisibleLine;
 }
@@ -2933,6 +3421,9 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *n) {
             if (sPanelVisible) {
                 sLastRenderedText.clear();
                 sCurrentFilePath.clear();
+                // Render cost / diagram flag describe the previous document.
+                sLastRenderMs = -1;
+                sLastRenderHadDiagrams = false;
 
                 // Remembered preview position for the newly active document?
                 // Prime the sync trackers with the CURRENT caret/viewport so
@@ -2962,6 +3453,9 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *n) {
             break;
 
         case SCN_MODIFIED:
+            // Edits that came FROM the preview are not echoed back to it —
+            // the page already renders the new text (mdnotepad's pattern).
+            if (sApplyingPageEdit) break;
             // Self-filter by modificationType — this host forwards EVERY
             // SCN_MODIFIED flavour raw (styling, markers, …), unlike the
             // filtered macOS/Windows fan-out. See PORTING_NOTES.md.
